@@ -2768,7 +2768,26 @@ const { aiCliKernelArchiveList: archiveList, aiCliKernelArchiveShow: archiveShow
 /* ---- 命名與依賴方向 ---- */
 {
   const walk = dir => readdirSync(dir, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? walk(join(dir, entry.name)) : entry.name.endsWith('.ts') ? [join(dir, entry.name)] : []);
-  const offenders = ['core', 'agents', 'models', 'plugins'].flatMap(name => walk(join(ROOT, 'src', name))).filter(file => /ai-cli_kernel/.test(readFileSync(file, 'utf8')));
+  // 檢查依賴方向（模組路徑），不是字串出現：外掛名稱這類資料（如 'ai-cli_kernel_panel'）不算依賴。
+  const importsKernel = text => [
+    /\b(?:import|export)\b[^'"`;]*?\bfrom\s*['"`]([^'"`]+)['"`]/g,
+    /\bimport\s*['"`]([^'"`]+)['"`]/g,
+    /\b(?:import|require)\s*\(\s*['"`]([^'"`]+)['"`]\s*\)/g,
+  ].some(re => [...text.matchAll(re)].some(m => /(^|[\\/])ai-cli_kernel([\\/]|$)/.test(m[1])));
+  check('依賴比對：import／export-from／動態 import／require 指向 ai-cli_kernel 會被抓', [
+    `import { x } from '../ai-cli_kernel/plan.js';`,
+    `export * from '../ai-cli_kernel/a.js';`,
+    `const m = await import('../ai-cli_kernel/a.js');`,
+    `const r = require("../ai-cli_kernel/a.js");`,
+    `import '../ai-cli_kernel/side.js';`,
+    `import {\n  a,\n  b,\n} from '../../ai-cli_kernel/x.js';`,
+  ].every(importsKernel));
+  check('依賴比對：資料裡的外掛名稱與註解字串不會誤判', [
+    `const name = 'ai-cli_kernel_panel';`,
+    `const list = ['ai-cli_kernel_panel', 'ai-cli_project-flow'];`,
+    `import { x } from './other.js'; const n = 'ai-cli_kernel_panel';`,
+  ].every(text => !importsKernel(text)));
+  const offenders = ['core', 'agents', 'models', 'plugins'].flatMap(name => walk(join(ROOT, 'src', name))).filter(file => importsKernel(readFileSync(file, 'utf8')));
   check('原生的 core、agents、models、plugins 不依賴 ai-cli_kernel', offenders.length === 0, offenders.join(', '));
 }
 {
