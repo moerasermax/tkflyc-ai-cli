@@ -15,7 +15,8 @@ import { getUpdateStatus, type UpdateResult } from './updater.js';
 import { getServerIdentity, type ServerIdentity } from './identity.js';
 import { execFile, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { windowlessHostMode, windowlessHostPath, type WindowlessHostMode } from './win-job-host.js';
+import { POWERSHELL_EXE, windowlessHostModeInfo, windowlessHostPath, type WindowlessHostMode } from './win-job-host.js';
+import { readWindowlessDeletion, type WindowlessDeletionRecord, type WindowlessHostSource } from './windowless-preference.js';
 
 /**
  * Windows 的 windowless 輔助程式狀態（#25）。
@@ -31,6 +32,10 @@ import { windowlessHostMode, windowlessHostPath, type WindowlessHostMode } from 
 export interface WindowlessHelperStatus {
   /** 這個行程目前用哪一種 host：compiled＝編譯的 exe；powershell＝exe 用不了時改用的系統 PowerShell（#25）。 */
   mode: WindowlessHostMode;
+  /** 生效模式從哪來：env＝AI_CLI_WINDOWLESS_HOST；config＝set_config windowless_host；fallback＝本行程 exe 用不了；default＝內建。 */
+  modeSource: WindowlessHostSource;
+  /** 磁碟上的「exe 被防毒刪除／封鎖」紀錄摘要（跨行程累計）；null＝沒有紀錄。 */
+  deletions: WindowlessDeletionRecord | null;
   path: string;
   exists: boolean;
   antivirus?: string[] | null;
@@ -44,17 +49,33 @@ const parseProducts = (stdout: string): string[] => stdout.split(/\r?\n/).map((l
 
 /** CLI doctor 用：只卡住那一次 CLI 行程。 */
 export function listAntivirusProducts(): string[] | null {
-  const result = spawnSync('powershell.exe', ANTIVIRUS_ARGS, { encoding: 'utf8', timeout: 8000, windowsHide: true });
+  // System32 的完整路徑：裸名稱會先找工作目錄與 PATH，同名程式會被執行（稽核 gpt-6.2-sol）。
+  const result = spawnSync(POWERSHELL_EXE, ANTIVIRUS_ARGS, { encoding: 'utf8', timeout: 8000, windowsHide: true });
   if (result.status !== 0 || typeof result.stdout !== 'string') return null;
   return parseProducts(result.stdout);
 }
 
 /** MCP doctor 用：非同步，查詢卡住時不會擋住同一個 server 的其他請求（稽核 gpt-6.2-sol）。 */
-export function listAntivirusProductsAsync(): Promise<string[] | null> {
+export function listAntivirusProductsAsync(options: { unref?: boolean } = {}): Promise<string[] | null> {
   return new Promise((resolve) => {
-    execFile('powershell.exe', ANTIVIRUS_ARGS, { encoding: 'utf8', timeout: 8000, windowsHide: true }, (error, stdout) => {
+    if (!options.unref) {
+      execFile(POWERSHELL_EXE, ANTIVIRUS_ARGS, { encoding: 'utf8', timeout: 8000, windowsHide: true }, (error, stdout) => {
+        resolve(error || typeof stdout !== 'string' ? null : parseProducts(stdout));
+      });
+      return;
+    }
+    // 刪除紀錄補防毒名稱時用：不讓 job-runner 等短命行程為了這個查詢多活。execFile 的 timeout 內部計時器是 ref 的，
+    // 所以這裡不用它，改由自己的 unref 計時器到時結束「這一個」child（持有的物件，不依名稱）。
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const child = execFile(POWERSHELL_EXE, ANTIVIRUS_ARGS, { encoding: 'utf8', windowsHide: true }, (error, stdout) => {
+      clearTimeout(timer);
       resolve(error || typeof stdout !== 'string' ? null : parseProducts(stdout));
     });
+    timer = setTimeout(() => { try { child.kill(); } catch { /* 已結束 */ } }, 8000);
+    timer.unref();
+    child.unref();
+    (child.stdout as { unref?: () => void } | null)?.unref?.();
+    (child.stderr as { unref?: () => void } | null)?.unref?.();
   });
 }
 
@@ -63,14 +84,16 @@ export function getWindowlessHelperStatus(probeAntivirus = false): WindowlessHel
   if (process.platform !== 'win32') return undefined;
   const { target } = windowlessHostPath();
   const exists = existsSync(target);
-  const mode = windowlessHostMode();
+  const { mode, source } = windowlessHostModeInfo();
   return {
     mode,
+    modeSource: source,
+    deletions: readWindowlessDeletion() ?? null,
     path: target,
     exists,
     ...(probeAntivirus ? { antivirus: listAntivirusProducts() } : {}),
     note: mode === 'powershell'
-      ? 'using the built-in PowerShell host (forced by AI_CLI_WINDOWLESS_HOST=powershell, or the compiled helper was unusable in this process); no compiled helper is needed'
+      ? `using the built-in PowerShell host (${source === 'env' ? 'forced by AI_CLI_WINDOWLESS_HOST=powershell' : source === 'config' ? 'chosen with set_config windowless_host="powershell"' : 'the compiled helper was unusable in this process'}); no compiled helper is needed`
       : exists
         ? 'present'
         : 'not present: it is built on the next run. If antivirus removes it, ai-cli switches to the built-in PowerShell host automatically (slower, no exception needed).',
@@ -83,7 +106,7 @@ export function getWindowlessHelperStatus(probeAntivirus = false): WindowlessHel
  * `server` 那欄不是裝飾：呼叫端只從 MCP 註冊看得到一行 `node .../dist/server.js`，
  * 認不出這是哪個 repo／npm 套件。見 identity.ts 檔頭。
  */
-export function getCliDoctorStatus(options: { probeAntivirus?: boolean } = {}): { [key: string]: CliDoctorStatus[string] | UpdateResult | ServerIdentity | WindowlessHelperStatus | undefined; checks: CliDoctorStatus['checks']; update: UpdateResult; server: ServerIdentity; windowlessHelper?: WindowlessHelperStatus } {
+export function getCliDoctorStatus(options: { probeAntivirus?: boolean } = {}): { [key: string]: CliDoctorStatus[string] | UpdateResult | ServerIdentity | WindowlessHelperStatus | string | undefined; checks: CliDoctorStatus['checks']; update: UpdateResult; server: ServerIdentity; windowlessHelper?: WindowlessHelperStatus } {
   const windowlessHelper = getWindowlessHelperStatus(options.probeAntivirus === true);
   return { ...buildDoctorStatus(
     listAgents()

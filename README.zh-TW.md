@@ -501,7 +501,7 @@ MCP 工具 `ai-cli_kernel_*` 預設不列出且拒絕呼叫；`ai-cli kernel ena
 | `AI_CLI_BREAKER_DUP_LIMIT` | 視窗內「同一 agent + 同一 prompt」最大次數，超過視為迴圈（預設 `6`） |
 | `AI_CLI_BREAKER_COOLDOWN_SEC` | 觸發後的開路冷卻秒數（預設 `120`） |
 | `AI_CLI_DEFAULT_REASONING_EFFORT` | 覆寫 `config.json` 的 reasoning 預設值（見下方「使用者設定檔（config.json）」） |
-| `AI_CLI_WINDOWLESS_HOST=powershell` | Windows：一律用系統內建的 PowerShell 當無視窗 host，不使用現場編譯的 `ai-cli-windowless-host.exe`。平常不需要設：exe 被防毒移除或封鎖時會自動改用（#25），這個變數是強制開關與測試用。代價是每次包容呼叫多約 2～3 秒 |
+| `AI_CLI_WINDOWLESS_HOST=powershell` | Windows：一律用系統內建的 PowerShell 當無視窗 host，不使用現場編譯的 `ai-cli-windowless-host.exe`。平常不需要設：exe 被防毒移除或封鎖時會自動改用（#25），這個變數是強制開關與測試用。代價是每次包容呼叫多約 2～3 秒。也接受 `compiled`。優先於設定檔的 `windowlessHost`（見 `set_config` 的 `windowless_host`）；設了這個變數就不會再出現 `windowlessNotice` 詢問 |
 
 ## 模型目錄的出處與查詢時間
 
@@ -586,6 +586,7 @@ agent 的 `discoverModels` 現在必須回 Promise、有逾時且永不 reject�
 | `defaultReasoningEffort` | 呼叫端沒帶 `reasoning_effort` 時，所有支援 reasoning 的 agent 套用的預設 |
 | `aliasReasoningEffort` | 針對特定 model/alias 的覆蓋，優先於 `defaultReasoningEffort` |
 | `aliasModel` | 把 alias 重新指向另一個 model，優先於 `catalog.ts` 寫死的 `MODEL_ALIASES`（見下方「alias 重新指向」） |
+| `windowlessHost` | Windows：`"powershell"` 或 `"compiled"`，固定 windowless host 的選擇（見 `set_config` 的 `windowless_host`）。未設定＝用編譯的 exe，被防毒刪掉時該行程改走 PowerShell |
 
 檔案中它不認識的欄位會原封保留，`set_config` 寫入時也不會被吃掉。
 
@@ -654,7 +655,10 @@ reasoning 預設值的優先序（高 → 低）：
 | `alias_model` | `{"codex-ultra": "gpt-5.6-terra"}` — 重新指向 |
 | `alias_reasoning_effort` | `{"codex-ultra": "high"}` — 該 alias 的預設 reasoning |
 | `default_reasoning_effort` | 全域 reasoning 預設 |
-| `unset` | `["codex-ultra"]` 會**同時**清掉該 alias 的 model 與 reasoning 兩種覆寫；`["defaultReasoningEffort"]` 清全域預設 |
+| `windowless_host` | Windows：`"powershell"`＝完全不編譯輔助 exe（防毒不再刪、不再跳警告；每個 job 啟動約多 2～3 秒）；`"compiled"`＝照舊用 exe，被防毒刪掉時該次照舊改走 PowerShell，但不再詢問。寫進 `config.json` 的 `windowlessHost`，立即生效 |
+| `unset` | `["codex-ultra"]` 會**同時**清掉該 alias 的 model 與 reasoning 兩種覆寫；`["defaultReasoningEffort"]` 清全域預設；`["windowlessHost"]` 回到預設行為 |
+
+**`windowlessNotice` 是要問使用者的問題**：輔助 exe 被防毒刪過（紀錄在 `<AI_CLI_STATE_DIR>/windowless-helper-deleted.json`）、設定檔沒有 `windowlessHost`、環境變數也沒強制時，`run`（每個 MCP server 行程最多一次）與 `doctor`（每次）的回應會附這個欄位。呼叫端 agent 應該轉問使用者，再依答案呼叫 `set_config`，不要自己決定。
 
 回傳與 `models` 相同的 payload，可以立刻看到生效狀態。`models` 的每筆 alias 附帶
 `source`（`builtin` / `config`），**被 config 重指的那幾筆**額外附 `builtinResolvesTo`

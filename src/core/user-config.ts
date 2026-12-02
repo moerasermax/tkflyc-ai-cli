@@ -6,7 +6,8 @@
  *   {
  *     "defaultReasoningEffort": "medium",
  *     "aliasReasoningEffort": { "claude-ultra": "medium", "codex-ultra": "medium" },
- *     "aliasModel": { "codex-ultra": "gpt-5.6-terra" }
+ *     "aliasModel": { "codex-ultra": "gpt-5.6-terra" },
+ *     "windowlessHost": "powershell"
  *   }
  *
  * 設計原則：
@@ -35,7 +36,16 @@ export interface UserConfig {
   aliasReasoningEffort?: Record<string, string>;
   /** alias → 實際 model 的覆寫，優先於 catalog 的內建 MODEL_ALIASES。 */
   aliasModel?: Record<string, string>;
+  /**
+   * Windows windowless host 的固定選擇（#25 後續）。未設定＝現行行為（用 exe，用不了時本行程改走 PowerShell）。
+   * - 'powershell'：完全不編譯 exe（防毒不再刪、不再跳警告；每個 job 啟動約多 2～3 秒）。
+   * - 'compiled'：照舊用 exe；被刪時本次照舊備援，但不再請呼叫端詢問使用者。
+   */
+  windowlessHost?: WindowlessHostPreference;
 }
+
+export type WindowlessHostPreference = 'powershell' | 'compiled';
+export const WINDOWLESS_HOST_PREFERENCES: readonly WindowlessHostPreference[] = ['powershell', 'compiled'];
 
 export const CONFIG_DIR = process.env.AI_CLI_CONFIG_DIR || join(homedir(), '.local', 'share', 'ai-cli');
 export const CONFIG_PATH = join(CONFIG_DIR, 'config.json');
@@ -257,6 +267,15 @@ function parseAndCache(rawText: string): UserConfig {
     }
   }
 
+  if (typeof raw.windowlessHost === 'string') {
+    const host = raw.windowlessHost.trim().toLowerCase();
+    if ((WINDOWLESS_HOST_PREFERENCES as readonly string[]).includes(host)) {
+      config.windowlessHost = host as WindowlessHostPreference;
+    } else {
+      debugLog(`[Config] Ignoring invalid windowlessHost "${raw.windowlessHost}"`);
+    }
+  }
+
   // 凍結後才進快取：回傳的是共用參照，呼叫端如果改到它會污染所有後續讀取。
   // 目前所有呼叫端都是唯讀（已逐一確認），凍結是為了讓將來的誤用當場丟錯而不是靜默生效。
   if (config.aliasModel) Object.freeze(config.aliasModel);
@@ -445,5 +464,6 @@ export function describeUserConfig(snapshot: ConfigSnapshot = loadUserConfigSnap
     defaultReasoningEffort: config.defaultReasoningEffort,
     aliasReasoningEffort: config.aliasReasoningEffort,
     builtinAliasReasoningEffort: BUILTIN_ALIAS_REASONING,
+    windowlessHost: config.windowlessHost,
   };
 }

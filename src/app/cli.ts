@@ -8,6 +8,7 @@
 import { runMcpServer } from './mcp.js';
 import { FileProcessService, type FileStartOptions } from '../core/file-process-service.js';
 import { getCliDoctorStatus } from '../core/doctor.js';
+import { updateWindowlessDeletionAntivirus, windowlessNotice } from '../core/windowless-preference.js';
 import { getModelsPayload } from '../models/catalog.js';
 import { refreshCatalogV2 } from '../models/catalog-v2.js';
 import { runExec } from './exec.js';
@@ -235,7 +236,13 @@ const defaultDeps: CliDeps = {
     getFileProcessService().peekProcesses(pids, peekTimeSec, includeToolCalls),
   killProcess: (pid) => getFileProcessService().killProcess(pid),
   cleanupProcesses: () => getFileProcessService().cleanupProcesses(),
-  getDoctorStatus: () => getCliDoctorStatus({ probeAntivirus: true }),
+  getDoctorStatus: () => {
+    const status = getCliDoctorStatus({ probeAntivirus: true });
+    updateWindowlessDeletionAntivirus(status.windowlessHelper?.antivirus);
+    // #25 後續：有刪除紀錄、使用者還沒選時，每次 doctor 都附上要問使用者的問題。
+    const notice = windowlessNotice();
+    return notice ? { ...status, windowlessNotice: notice } : status;
+  },
 };
 
 interface ParsedArgs {

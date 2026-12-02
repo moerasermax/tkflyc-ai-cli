@@ -27,7 +27,8 @@ import {
 } from '../models/catalog.js';
 import { refreshCatalogV2 } from '../models/catalog-v2.js';
 import { ALLOWED_REASONING_EFFORTS } from '../core/reasoning.js';
-import { updateUserConfig } from '../core/user-config.js';
+import { updateUserConfig, WINDOWLESS_HOST_PREFERENCES, type WindowlessHostPreference } from '../core/user-config.js';
+import { updateWindowlessDeletionAntivirus, windowlessNotice } from '../core/windowless-preference.js';
 import { validatePeekPids, validatePeekTimeSec } from '../core/peek.js';
 import { ProcessService } from '../core/process-service.js';
 import { CircuitBreakerError } from '../core/circuit-breaker.js';
@@ -58,6 +59,8 @@ export class AiCliMcpServer {
   private closed: Promise<void>;
   private stopUpdates?: () => void;
   private readonly equipment = getStandardEquipment();
+  /** #25 後續：windowlessNotice 在 run 的回應裡每個 server 行程最多附一次（doctor 每次都附）。 */
+  private windowlessNoticeDelivered = false;
 
   constructor() {
     const cliPaths = resolveAllCliPaths();
@@ -327,6 +330,8 @@ Use alias_model to repoint a model alias (for example {"codex-ultra": "gpt-5.6-t
             .map((a) => `"${a}"`)
             .join(', ')}.
 
+Use windowless_host (Windows only) to fix how ai-cli launches its hidden helper processes. "powershell": never compile the helper exe; antivirus stops deleting it and stops showing warnings, but each job starts about 2-3 seconds slower. "compiled": keep compiling and using the helper exe (the default behaviour); if antivirus removes it, that run still falls back to PowerShell automatically, and ai-cli stops asking about it. Only set this after the user has chosen: a windowlessNotice in run/doctor is a question for the user, not for you. Takes effect immediately; no restart needed.
+
 Use unset to drop overrides and fall back to the built-in defaults. Returns the same payload as the models tool so the effective state is visible right away.
 
 Note: antigravity (agy) normalizes display names to model ids ("Gemini 4 Neon (XHigh)" -> gemini-4-neon-xhigh) and passes the id as --model. Targets "agy" and "agy-default" omit --model and let the agy CLI pick its default.`,
@@ -350,11 +355,17 @@ Note: antigravity (agy) normalizes display names to model ids ("Gemini 4 Neon (X
                 description:
                   'Default reasoning effort for reasoning-capable agents when neither run nor an alias override specifies one.',
               },
+              windowless_host: {
+                type: 'string',
+                enum: [...WINDOWLESS_HOST_PREFERENCES],
+                description:
+                  'Windows only. "powershell" = never compile the helper exe (no antivirus deletions or warnings; each job starts ~2-3 s slower). "compiled" = keep using the compiled helper exe; if antivirus removes it, the run still falls back to PowerShell, and the windowlessNotice question is no longer shown. Set only after the user has chosen.',
+              },
               unset: {
                 type: 'array',
                 items: { type: 'string' },
                 description:
-                  'Keys to remove: an alias name clears both its model and reasoning overrides; "defaultReasoningEffort" clears the global default.',
+                  'Keys to remove: an alias name clears both its model and reasoning overrides; "defaultReasoningEffort" clears the global default; "windowlessHost" returns to the default behaviour (compiled helper with PowerShell fallback; the question is asked again after a deletion).',
               },
             },
           },
@@ -416,10 +427,16 @@ Note: antigravity (agy) normalizes display names to model ids ("Gemini 4 Neon (X
         case 'doctor': {
           // 只有使用者主動叫 doctor 才查防毒（PowerShell，約 1 秒）；啟動檢查不查。非同步，不擋其他請求。
           const status = getCliDoctorStatus();
-          if (status.windowlessHelper) status.windowlessHelper.antivirus = await listAntivirusProductsAsync();
+          if (status.windowlessHelper) {
+            status.windowlessHelper.antivirus = await listAntivirusProductsAsync();
+            updateWindowlessDeletionAntivirus(status.windowlessHelper.antivirus);
+            if (status.windowlessHelper.deletions && status.windowlessHelper.antivirus?.length) status.windowlessHelper.deletions.antivirus = status.windowlessHelper.antivirus;
+          }
           status.update.notice = this.sessionUpdateNotice(status.update.notice);
           status.update.noticeDelivered = this.sessionUpdateNotice(status.update.noticeDelivered);
-          return this.jsonResult(status);
+          // #25 後續：有刪除紀錄、使用者還沒選時，doctor 每次都附上要問使用者的問題。
+          const windowless = windowlessNotice();
+          return this.jsonResult(windowless ? { ...status, windowlessNotice: windowless } : status);
         }
         case 'models': {
           await refreshCatalogV2();
@@ -515,10 +532,16 @@ Note: antigravity (agy) normalizes display names to model ids ("Gemini 4 Neon (X
       return entry.trim();
     });
 
-    if (!aliasModel && !aliasReasoning && !defaultEffort && unset.length === 0) {
+    const windowlessRaw = toolArguments.windowless_host;
+    if (windowlessRaw !== undefined && (typeof windowlessRaw !== 'string' || !(WINDOWLESS_HOST_PREFERENCES as readonly string[]).includes(windowlessRaw.trim().toLowerCase()))) {
+      throw new McpError(ErrorCode.InvalidParams, `windowless_host must be one of: ${WINDOWLESS_HOST_PREFERENCES.join(', ')}.`);
+    }
+    const windowlessHost = (windowlessRaw as string | undefined)?.trim().toLowerCase() as WindowlessHostPreference | undefined;
+
+    if (!aliasModel && !aliasReasoning && !defaultEffort && !windowlessHost && unset.length === 0) {
       throw new McpError(
         ErrorCode.InvalidParams,
-        'Nothing to change. Provide at least one of alias_model, alias_reasoning_effort, default_reasoning_effort, unset.'
+        'Nothing to change. Provide at least one of alias_model, alias_reasoning_effort, default_reasoning_effort, windowless_host, unset.'
       );
     }
 
@@ -542,7 +565,7 @@ Note: antigravity (agy) normalizes display names to model ids ("Gemini 4 Neon (X
       this.assertValidEffort('default_reasoning_effort', defaultEffort);
     }
     for (const key of unset) {
-      if (key !== 'defaultReasoningEffort') {
+      if (key !== 'defaultReasoningEffort' && key !== 'windowlessHost') {
         this.assertKnownAlias(key);
       }
     }
@@ -565,9 +588,12 @@ Note: antigravity (agy) normalizes display names to model ids ("Gemini 4 Neon (X
       if (defaultEffort) {
         raw.defaultReasoningEffort = defaultEffort.toLowerCase();
       }
+      if (windowlessHost) {
+        raw.windowlessHost = windowlessHost;
+      }
       for (const key of unset) {
-        if (key === 'defaultReasoningEffort') {
-          delete raw.defaultReasoningEffort;
+        if (key === 'defaultReasoningEffort' || key === 'windowlessHost') {
+          delete raw[key];
           continue;
         }
         // alias 名稱：同時清掉 model 與 reasoning 兩種覆寫。
@@ -620,7 +646,10 @@ Note: antigravity (agy) normalizes display names to model ids ("Gemini 4 Neon (X
           ? { system_prompt: toolArguments.system_prompt }
           : {}),
       });
-      return this.jsonResult({ ...result, updateNotice: this.sessionUpdateNotice(consumeNotice()) });
+      // #25 後續：exe 被防毒刪過、使用者還沒選時，每個 server 行程在 run 回應裡最多附一次問題。
+      const windowless = this.windowlessNoticeDelivered ? null : windowlessNotice();
+      if (windowless) this.windowlessNoticeDelivered = true;
+      return this.jsonResult({ ...result, updateNotice: this.sessionUpdateNotice(consumeNotice()), ...(windowless ? { windowlessNotice: windowless } : {}) });
     } catch (error) {
       // 熔斷器攔截：回傳清楚的錯誤，讓呼叫端知道是框架迴圈防護而非一般失敗。
       if (error instanceof CircuitBreakerError) {

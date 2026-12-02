@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { configWindowlessHost, envWindowlessHost, recordWindowlessDeletion, type WindowlessHostSource } from './windowless-preference.js';
 
 const SOURCE = String.raw`
 using System; using System.IO; using System.Text; using System.Runtime.InteropServices;
@@ -132,11 +133,38 @@ export function remainingTime(deadline: number | undefined, limit: number): numb
  * 做和 exe 一樣的事（私有 kill-on-close Job、核對呼叫者、逾時或呼叫者消失就終止整個 Job），
  * 不寫任何執行檔到磁碟。切換後同一個行程一直用它（不會每次都再編一次再被砍）。
  * AI_CLI_WINDOWLESS_HOST=powershell 可強制使用（測試兩條路徑等價，也是使用者的逃生口）。
+ *
+ * 2026-12-02 起（使用者決定）：偏好的來源依序是 環境變數 AI_CLI_WINDOWLESS_HOST → 設定檔 windowlessHost
+ * （set_config windowless_host）→ 本行程的 fallbackMode → 內建 'compiled'。
+ * 環境變數（powershell 或 compiled）是使用者的逃生口，永遠最高優先、不被 fallback 蓋過：env compiled 時每次都試 exe，
+ * 用不了時該次照常改走 PowerShell（runWindowless／ensureWindowlessRoot 的重試不看來源）。
+ * 設定檔或預設的 'compiled'，本行程若已確認 exe 用不了，仍沿用 PowerShell host——那個 'compiled' 的意思是
+ * 「照舊用 exe、被刪時本次照舊備援」，不是「每個 job 都重編一次再被刪」（使用者 2026-12-02 同意）。
+ * 每次呼叫都重讀設定檔（user-config 以內容為快取鍵），所以 set_config 之後不必重啟，job-runner 等子行程也讀得到。
  */
 export type WindowlessHostMode = 'compiled' | 'powershell';
 let fallbackMode: WindowlessHostMode | undefined;
 export function windowlessHostMode(): WindowlessHostMode {
-  return process.env.AI_CLI_WINDOWLESS_HOST === 'powershell' ? 'powershell' : (fallbackMode ?? 'compiled');
+  return windowlessHostModeInfo().mode;
+}
+export function windowlessHostModeInfo(): { mode: WindowlessHostMode; source: WindowlessHostSource } {
+  const env = envWindowlessHost();
+  if (env) return { mode: env, source: 'env' };
+  const config = configWindowlessHost();
+  if (config === 'powershell') return { mode: 'powershell', source: 'config' };
+  if (fallbackMode) return { mode: fallbackMode, source: 'fallback' };
+  return { mode: 'compiled', source: config ? 'config' : 'default' };
+}
+/**
+ * 本行程第一次確認 exe 用不了時，把事實記到 state dir（windowless-preference.ts），讓呼叫端去問使用者。
+ * 每個行程只記一次：切換之後同一行程不會再編 exe。記錄失敗不影響 run。
+ */
+let deletionRecorded = false;
+function recordFallbackOnce(duringLaunch = false): void {
+  if (deletionRecorded || fallbackMode !== 'powershell') return;
+  deletionRecorded = true;
+  // duringLaunch：exe 已啟動後才被殺並移除，那次 job 失敗、不重跑（見 runCompiled），通知要照實說。
+  try { const { target } = windowlessHostPath(); recordWindowlessDeletion(target, duringLaunch ? 'removed-during-launch' : existsSync(target) ? 'blocked' : 'missing'); } catch { /* 記不下來就算了 */ }
 }
 let rootReady: Promise<string> | undefined;
 /**
@@ -148,6 +176,7 @@ export async function ensureWindowlessRoot(deadline?: number): Promise<string> {
     try { return dirname(await ensureWindowlessHost(deadline)); }
     catch (error) { if (!(error instanceof WindowlessHelperUnavailableError)) throw error; fallbackMode = 'powershell'; }
   }
+  recordFallbackOnce();
   remainingTime(deadline, 55000);
   if (!rootReady) { const created: Promise<string> = compileHost(deadline, false).catch(error => { if (rootReady === created) rootReady = undefined; throw error; }); rootReady = created; }
   const pending = rootReady;
@@ -264,7 +293,7 @@ export async function runWindowless(script: string, env: NodeJS.ProcessEnv = {},
   return runViaPowerShellHost(script, env, background, timeoutMs, deadline);
 }
 
-const POWERSHELL_EXE = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+export const POWERSHELL_EXE = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const psQuote = (s: string) => `'${s.replaceAll("'", "''")}'`;
 /**
  * WindowlessHost.Main 的 PowerShell 版本（見 SOURCE）。差異只有兩處，都不放寬包容：
@@ -318,6 +347,7 @@ function relayScript(encoded: string): string {
   return `const {spawn}=require('node:child_process');const c=spawn(${JSON.stringify(POWERSHELL_EXE)},${JSON.stringify(args)},{stdio:'ignore',windowsHide:true});c.on('error',()=>{process.exitCode=126;});c.on('close',code=>{process.exitCode=code===null?124:code;});`;
 }
 async function runViaPowerShellHost(script: string, env: NodeJS.ProcessEnv, background: boolean, timeoutMs: number, deadline?: number): Promise<void> {
+  recordFallbackOnce();
   const limit = remainingTime(deadline, Math.max(1, Math.min(45000, timeoutMs)));
   const encoded = Buffer.from(powerShellHostScript(script, background, process.pid, limit), 'utf16le').toString('base64');
   // 外層期限：host 自己的逾時之外再多 5 秒；被殺時中介的 libuv Job 收掉 host，host 的私有 Job 收掉腳本子孫。
@@ -367,7 +397,7 @@ async function runCompiled(script: string, env: NodeJS.ProcessEnv, background: b
       if(code===0){resolve();return;}
       // #25：非 0 結束而且 exe 已經不見＝防毒在執行掃描時殺掉並移除它。這次不重跑（腳本可能已部分執行），
       // 但之後改走 PowerShell host；前綴維持 "Windowless PowerShell failed"，呼叫端既有的傳輸錯誤重送照常運作。
-      if(!existsSync(host)){if(ready===generation)ready=undefined;fallbackMode='powershell';reject(new Error(`Windowless PowerShell failed (${code}); ${script} — helper ${host} disappeared during launch; ${ANTIVIRUS_HINT}. Later calls use the PowerShell host.`));return;}
+      if(!existsSync(host)){if(ready===generation)ready=undefined;fallbackMode='powershell';recordFallbackOnce(true);reject(new Error(`Windowless PowerShell failed (${code}); ${script} — helper ${host} disappeared during launch; ${ANTIVIRUS_HINT}. Later calls use the PowerShell host.`));return;}
       reject(new Error(`Windowless PowerShell failed (${code}); ${script}`));
     });
   });
