@@ -31,11 +31,11 @@ function check(ok, name, detail = '') {
 
 // codex 的 query 會先讀 session 檔；不隔離的話會讀到這台機器真正的 ~/.codex，
 // 測試結果就取決於最近有沒有人用過 codex。指向空的暫存目錄。
-import { mkdtempSync, mkdirSync, writeFileSync as writeFile, utimesSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync as writeFile, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 process.env.CODEX_HOME = mkdtempSync(join(tmpdir(), 'ai-cli-codex-home-'));
 
-const { parseCodexUsage, parseClaudeUsage, parseAgyUsage, renderTerminal, readCodexSessionRateLimits, CodexUsageProvider, UsageService, isCodexTuiReady, codexStatusWrites } = await import(
+const { parseCodexUsage, parseClaudeUsage, parseAgyUsage, renderTerminal, readCodexSessionRateLimits, CodexUsageProvider, UsageService, isCodexTuiReady, codexStatusWrites, AgyUsageProvider, agyUsageCwd } = await import(
   pathToFileURL(join(ROOT, 'dist', 'plugins', 'usage-service.js')).href
 );
 
@@ -465,6 +465,31 @@ check(renderTerminal(`a${E}[>1ub${E}[<uc${E}[?2026hd`) === 'abcd', '帶 < = > ? 
 check(renderTerminal(`${E}(Bok`) === 'ok', 'ESC ( B 這類字集指定整段吃掉（不能留下 B）');
 check(renderTerminal('a\tb') === `a${' '.repeat(7)}b`, 'tab 跳到下一個定位點（8 格）');
 check(renderTerminal(`ab${E}7cd${E}8X`) === 'abXd' && renderTerminal(`ab${E}[scd${E}[uX`) === 'abXd', '存／取游標位置（ESC 7/8、ESC[s/u）');
+
+// agy 額度查詢：固定在 ai-cli state dir 底下執行；遇到信任提示立刻失敗，不回答也不寫設定。
+{
+  const { resolve: resolvePath } = await import('node:path');
+  const stateDir = mkdtempSync(join(tmpdir(), 'ai-cli-agy-usage-state-'));
+  const prevState = process.env.AI_CLI_STATE_DIR;
+  process.env.AI_CLI_STATE_DIR = stateDir;
+  const spawns = [], writes = []; let killed = 0;
+  const trustText = `${E}[2J\r\nAccessing workspace:\r\n\r\nD:\\x\r\nDo you trust the contents of this project?\r\n> Yes, I trust this folder\r\n  No, exit\r\n`;
+  const fakePty = () => ({ spawn(file, args, opts) {
+    spawns.push({ file, args, cwd: opts.cwd });
+    let onData = () => {};
+    setTimeout(() => onData(trustText), 10);
+    return { pid: 4242, onData: (cb) => { onData = cb; }, onExit: () => {}, write: (d) => writes.push(d), kill: () => { killed++; } };
+  } });
+  const expectCwd = join(resolvePath(stateDir), 'agy-usage');
+  check(agyUsageCwd() === expectCwd, 'agy 額度查詢 cwd 是 <AI_CLI_STATE_DIR>/agy-usage', agyUsageCwd());
+  const t0 = Date.now(); let err = null;
+  try { await new AgyUsageProvider('agy', fakePty).query(); } catch (e) { err = e; }
+  check(spawns.length === 1 && spawns[0].cwd === expectCwd, 'agy 額度查詢 spawn 的 cwd 是固定的 agy-usage 目錄', JSON.stringify(spawns));
+  check(existsSync(expectCwd), '啟動前已建立 agy-usage 目錄');
+  check(err && Date.now() - t0 < 5000 && err.message.includes(expectCwd) && err.message.includes('尚未信任'), '信任提示立刻以含完整路徑的錯誤結束（不等 20 秒）', String(err?.message));
+  check(writes.length === 0 && killed === 1, '信任提示時不對 pty 寫入任何東西，且只結束自己啟動的 pty', `writes=${JSON.stringify(writes)} killed=${killed}`);
+  if (prevState === undefined) delete process.env.AI_CLI_STATE_DIR; else process.env.AI_CLI_STATE_DIR = prevState;
+}
 
 const failed = results.filter(([ok]) => !ok).length;
 if (failed > 0) {

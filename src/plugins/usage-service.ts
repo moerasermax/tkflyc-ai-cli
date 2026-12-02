@@ -7,9 +7,10 @@
 import { spawn } from 'node:child_process';
 import { buildWorkerEnv } from '../core/worker-env.js';
 import { createRequire } from 'node:module';
-import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve as resolvePath } from 'node:path';
+import { jobStateDir } from '../core/live-jobs.js';
 import { stripAnsi } from '../core/ansi.js';
 import { readCodexAppServerUsage, readCodexCliVersion, stopCodexProcess } from './codex-app-server.js';
 
@@ -678,7 +679,20 @@ export class CodexUsageProvider {
   }
 }
 
-class AgyUsageProvider {
+/** agy 額度查詢固定使用的工作資料夾：ai-cli 自己的 state dir 底下，信任權限不散落在各專案。 */
+export function agyUsageCwd(): string { return join(resolvePath(jobStateDir()), 'agy-usage'); }
+
+/**
+ * agy 對未信任資料夾的提示（agy 1.5.22 實測原文，Windows）：
+ *   "Do you trust the contents of this project?"
+ *   "> Yes, I trust this folder" / "No, exit"
+ * 只比對第一行；看到就代表永遠等不到 "? for shortcuts"。
+ */
+export function hasAgyTrustPrompt(output: string): boolean {
+  return /Do you trust the contents of this project\?/.test(stripAnsi(output));
+}
+
+export class AgyUsageProvider {
   provider = 'agy';
   transport = 'pty';
   constructor(private cliPath: string, private ptyFactory = _loadPtyModule) {}
@@ -693,9 +707,11 @@ class AgyUsageProvider {
   private _run(): Promise<PtyRunResult> {
     return new Promise((resolve, reject) => {
       let ptyProc: any;
+      const cwd = agyUsageCwd();
       try {
+        mkdirSync(cwd, { recursive: true });
         const pty = this.ptyFactory();
-        ptyProc = pty.spawn(this.cliPath, ['--dangerously-skip-permissions'], { name: 'xterm-color', cols: 220, rows: 50, cwd: process.cwd(), env: buildWorkerEnv() });
+        ptyProc = pty.spawn(this.cliPath, ['--dangerously-skip-permissions'], { name: 'xterm-color', cols: 220, rows: 50, cwd, env: buildWorkerEnv() });
       } catch (e) { reject(e); return; }
       if (!ptyProc?.pid) { reject(new Error('agy pty.spawn returned no pid')); return; }
 
@@ -713,6 +729,13 @@ class AgyUsageProvider {
 
       ptyProc.onData((data: string) => {
         output += data;
+        if (!commandSent && hasAgyTrustPrompt(output)) {
+          // 不回答提示、不動 agy 設定：信任與否是使用者的決定。
+          if (settled) return; settled = true; cleanup();
+          try { ptyProc.kill(); } catch {}
+          reject(new Error(`agy 尚未信任 ${cwd}，請在該資料夾執行一次 agy 並選擇信任`));
+          return;
+        }
         if (!commandSent && output.includes('? for shortcuts')) {
           commandSent = true;
           setTimeout(() => {
