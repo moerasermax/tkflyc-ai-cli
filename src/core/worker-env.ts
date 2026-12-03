@@ -1,4 +1,4 @@
-import { isAbsolute, resolve } from 'node:path';
+import { resolve } from 'node:path';
 
 /** ai-cli 自己的目錄設定：子行程（runner、vendor CLI）cwd 不同，相對值會指到別處。 */
 const AI_CLI_DIR_VARS = ['AI_CLI_STATE_DIR', 'AI_CLI_CONFIG_DIR'] as const;
@@ -12,9 +12,14 @@ const AI_CLI_DIR_VARS = ['AI_CLI_STATE_DIR', 'AI_CLI_CONFIG_DIR'] as const;
  */
 export function buildWorkerEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, AI_CLI_WORKER: '1' };
-  for (const name of AI_CLI_DIR_VARS) {
-    const value = env[name];
-    if (value && !isAbsolute(value)) env[name] = resolve(value);
+  // Windows 的環境變數名稱不分大小寫（process.env 查得到 ai_cli_state_dir），展開成一般物件後要自己比。
+  const win = process.platform === 'win32';
+  for (const key of Object.keys(env)) {
+    const name = win ? key.toUpperCase() : key;
+    if (!(AI_CLI_DIR_VARS as readonly string[]).includes(name)) continue;
+    const value = env[key];
+    // 一律 resolve（對已是完整路徑的值是冪等的）：Windows 的 \foo、D:foo 被 isAbsolute 視為絕對，其實仍隨磁碟／cwd 變。
+    if (value) env[key] = resolve(value);
   }
   return env;
 }

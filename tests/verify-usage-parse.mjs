@@ -19,7 +19,7 @@
 
 import '../tools/stubs/catalog-test-env.mjs';
 import { pathToFileURL } from 'node:url';
-import { dirname, join, resolve as resolvePath } from 'node:path';
+import { dirname, isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -495,23 +495,35 @@ check(renderTerminal(`ab${E}7cd${E}8X`) === 'abXd' && renderTerminal(`ab${E}[scd
 {
   const base = resolvePath(tmpdir(), 'server-cwd');
   const posix = pinAgyCommandToServerCwd('agy', { PATH: './bin::/usr/bin', OTHER: 'x' }, base, 'linux');
-  check(posix.file === 'agy' && posix.env.PATH === [resolvePath(base, 'bin'), base, '/usr/bin'].join(':') && posix.env.OTHER === 'x',
+  check(posix.file === 'agy' && posix.env.PATH === [`${base}/./bin`, base, '/usr/bin'].join(':') && posix.env.OTHER === 'x',
     'POSIX：裸名稱保留，PATH 的相對項目與空項目（＝目前目錄）釘成 server cwd 的絕對路徑、順序不變', JSON.stringify(posix));
   const rel = pinAgyCommandToServerCwd('./bin/agy', { PATH: '/usr/bin' }, base, 'linux');
-  check(rel.file === resolvePath(base, 'bin/agy') && rel.env.PATH === '/usr/bin', '相對指令路徑 → 以 server cwd 解析；絕對 PATH 原樣', JSON.stringify(rel));
+  check(rel.file === `${base}/./bin/agy` && rel.env.PATH === '/usr/bin', '相對指令路徑 → 以 server cwd 解析；絕對 PATH 原樣', JSON.stringify(rel));
+  check(pinAgyCommandToServerCwd('bin/../agy', {}, base, 'linux').file === `${base}/bin/../agy`, 'POSIX 不做字面正規化（.. 經過 symlink 要交給核心解析）');
+  check(pinAgyCommandToServerCwd('tools\\agy', { PATH: '/opt/bin' }, base, 'linux').file === 'tools\\agy', 'POSIX 的反斜線是檔名的一部分：仍是裸名稱、走 PATH');
   if (process.platform === 'win32') {
-    const win = pinAgyCommandToServerCwd('agy', { Path: 'C:/Windows;;tools' }, base, 'win32');
-    check(win.env.Path === ['C:/Windows', '', resolvePath(base, 'tools')].join(';') && !('PATH' in win.env), 'Windows：沿用原本大小寫的 Path 鍵、空項目不變、相對項目釘成絕對', JSON.stringify(win));
+    const win = pinAgyCommandToServerCwd('agy', { Path: 'C:/Windows;;tools;\\rooted' }, base, 'win32');
+    check(win.env.Path === ['C:/Windows', '', resolvePath(base, 'tools'), resolvePath(base, '\\rooted')].join(';') && !('PATH' in win.env),
+      'Windows：沿用原本大小寫的 Path 鍵、空項目不變、相對項目與 \\rooted 釘成含磁碟的完整路徑', JSON.stringify(win));
+    check(pinAgyCommandToServerCwd('bin\\agy', {}, base, 'win32').file === resolvePath(base, 'bin', 'agy'), 'Windows：反斜線的相對指令路徑也解析');
   }
   check(pinAgyCommandToServerCwd('agy', {}, base, 'linux').file === 'agy', '沒有 PATH 也不丟錯');
-  // 經過 provider：spawn 收到的是釘好的指令與 env
+  // 經過 provider：spawn 收到的是釘好的指令與 env（只記錄判定結果，不印出 PATH）
   const spawned = [];
   const fakePty = () => ({ spawn: (file, args, opts) => {
-    spawned.push({ file });
+    const key = Object.keys(opts.env).find((k) => k.toUpperCase() === 'PATH');
+    const first = String(opts.env[key] ?? '').split(process.platform === 'win32' ? ';' : ':')[0];
+    spawned.push({ file, firstPathEntry: first });
     return { pid: 4243, onData: (cb) => setTimeout(() => cb('Do you trust the contents of this project?'), 5), onExit: () => {}, write: () => {}, kill: () => {} };
   } });
+  const savedPath = process.env.PATH;
+  process.env.PATH = ['relbin', savedPath].join(process.platform === 'win32' ? ';' : ':');
   try { await new AgyUsageProvider(join('.', 'bin', 'agy'), fakePty).query(); } catch { /* 信任提示 → 預期的錯誤 */ }
-  check(spawned.length === 1 && spawned[0].file === resolvePath('bin', 'agy'), 'AgyUsageProvider spawn 的是以 server cwd 解析的絕對指令路徑', JSON.stringify(spawned));
+  finally { process.env.PATH = savedPath; }
+  check(spawned.length === 1 && isAbsolute(spawned[0].file) && resolvePath(spawned[0].file) === resolvePath('bin', 'agy'),
+    'AgyUsageProvider spawn 的是以 server cwd 解析的絕對指令路徑', JSON.stringify(spawned.map((s) => s.file)));
+  check(spawned.length === 1 && isAbsolute(spawned[0].firstPathEntry) && resolvePath(spawned[0].firstPathEntry) === resolvePath('relbin'),
+    'AgyUsageProvider 交給 spawn 的 env：PATH 的相對項目已釘成 server cwd 的絕對路徑', spawned[0]?.firstPathEntry);
 }
 
 const failed = results.filter(([ok]) => !ok).length;

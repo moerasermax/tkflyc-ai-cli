@@ -11019,23 +11019,23 @@
   {
     "name": "刪除紀錄不上鎖（多行程同時記錄會少記）",
     "file": "src/core/windowless-preference.ts",
-    "from": "    try { fd = openSync(lock, 'wx'); break; } catch (error) {",
-    "to": "    try { break; } catch (error) {",
+    "from": "      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') break;",
+    "to": "      break;",
     "script": "verify-windowless-preference.mjs",
     "expect": "次數不少記"
   },
   {
     "name": "相對 AI_CLI_STATE_DIR／CONFIG_DIR 原樣交給 runner",
     "file": "src/core/worker-env.ts",
-    "from": "    if (value && !isAbsolute(value)) env[name] = resolve(value);",
-    "to": "    if (value && !isAbsolute(value)) env[name] = value;",
+    "from": "    if (value) env[key] = resolve(value);",
+    "to": "    if (value) env[key] = value;",
     "script": "verify-windowless-preference.mjs",
     "expect": "相對 state／config 目錄"
   },
   {
     "name": "agy 額度查詢不釘 PATH 相對項目",
     "file": "src/plugins/usage-service.ts",
-    "from": "    return isAbsolute(entry) ? entry : resolvePath(base, entry);",
+    "from": "    return anchor(entry);",
     "to": "    return entry;",
     "script": "verify-usage-parse.mjs",
     "expect": "PATH 的相對項目"
@@ -11043,9 +11043,17 @@
   {
     "name": "agy 額度查詢不解析相對指令路徑",
     "file": "src/plugins/usage-service.ts",
-    "from": "  const file = !isAbsolute(cliPath) && /[\\\\/]/.test(cliPath) ? resolvePath(base, cliPath) : cliPath;",
+    "from": "  const file = (win ? /[\\\\/]/ : /\\//).test(cliPath) ? anchor(cliPath) : cliPath;",
     "to": "  const file = cliPath;",
     "script": "verify-usage-parse.mjs",
     "expect": "相對指令路徑"
+  },
+  {
+    "name": "刪除紀錄的鎖釋放時不核對 token（會刪掉別人的鎖）",
+    "file": "src/core/windowless-preference.ts",
+    "from": "    if (held && readLockToken(lock) === token) {",
+    "to": "    if (held) {",
+    "script": "verify-windowless-preference.mjs",
+    "expect": "不刪別人的鎖"
   }
 ]

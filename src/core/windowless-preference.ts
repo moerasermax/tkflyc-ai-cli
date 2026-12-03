@@ -8,7 +8,8 @@
  *
  * 這裡的所有讀寫都**不得讓 run 失敗**：紀錄讀不到或壞掉＝沒有紀錄；寫入失敗就算了。
  */
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { jobStateDir } from './live-jobs.js';
 import { loadUserConfig, type UserConfig, type WindowlessHostPreference } from './user-config.js';
@@ -68,28 +69,51 @@ function writeRecord(record: WindowlessDeletionRecord): boolean {
 const LOCK_WAIT_MS = 500, LOCK_STALE_MS = 5_000, LOCK_POLL_MS = 20;
 function sleepSync(ms: number): void { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
 
+function readLockToken(path: string): string | undefined {
+  try { return readFileSync(path, 'utf-8'); } catch { return undefined; }
+}
+
+/**
+ * 回收過期的鎖，而且只回收「判定時看到的那一把」：先原子改名到自己專屬的名字，再核對內容；
+ * 若改名搬走的其實是別人剛建立的新鎖（判定與改名之間被換掉），原樣放回。
+ */
+function reclaimStaleLock(lock: string, staleToken: string | undefined, token: string): void {
+  const moved = `${lock}.${token}.stale`;
+  try { renameSync(lock, moved); } catch { return; }
+  if (readLockToken(moved) === staleToken) { try { rmSync(moved, { force: true }); } catch { /* ignore */ } return; }
+  try { if (!existsSync(lock)) renameSync(moved, lock); else rmSync(moved, { force: true }); } catch { /* ignore */ }
+}
+
 /**
  * 在鎖內執行 read-modify-write。拿不到鎖（逾時、權限）時照樣執行：這只是紀錄，不能為了它讓 run 失敗或卡住。
- * 超過 LOCK_STALE_MS 的鎖視為持有者已死，直接回收。
+ * 鎖檔內容是持有者專屬的 token：釋放時只刪自己的鎖（持有過久被別人回收後，不會反過來刪掉別人的）。
+ * 超過 LOCK_STALE_MS 的鎖視為持有者已死，回收。每輪失敗都會睡 LOCK_POLL_MS，不忙等。
  */
 export function withDeletionRecordLock<T>(fn: () => T, waitMs: number = LOCK_WAIT_MS): T {
   const lock = `${windowlessDeletionPath()}.lock`;
-  let fd: number | undefined;
+  const token = `${process.pid}-${randomUUID()}`;
+  let held = false;
   const deadline = Date.now() + waitMs;
   try { mkdirSync(jobStateDir(), { recursive: true }); } catch { /* 下面 open 會再失敗，照樣不鎖執行 */ }
   for (;;) {
-    try { fd = openSync(lock, 'wx'); break; } catch (error) {
+    try {
+      const fd = openSync(lock, 'wx');
+      try { writeSync(fd, token); held = true; }
+      catch { try { rmSync(lock, { force: true }); } catch { /* 留下的空鎖會在 LOCK_STALE_MS 後被回收 */ } }
+      finally { closeSync(fd); }
+      break;
+    } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') break;
-      try { if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) { rmSync(lock, { force: true }); continue; } } catch { if (Date.now() >= deadline) break; continue; }
+      try {
+        const staleToken = readLockToken(lock);
+        if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) reclaimStaleLock(lock, staleToken, token);
+      } catch { /* 鎖剛好被放掉或讀不到：下一輪再試 */ }
       if (Date.now() >= deadline) break;
       sleepSync(LOCK_POLL_MS);
     }
   }
   try { return fn(); } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* ignore */ }
-      try { rmSync(lock, { force: true }); } catch { /* ignore */ }
-    }
+    if (held && readLockToken(lock) === token) { try { rmSync(lock, { force: true }); } catch { /* ignore */ } }
   }
 }
 

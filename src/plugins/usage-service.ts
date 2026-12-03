@@ -9,7 +9,7 @@ import { buildWorkerEnv } from '../core/worker-env.js';
 import { createRequire } from 'node:module';
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, resolve as resolvePath } from 'node:path';
+import { join, resolve as resolvePath } from 'node:path';
 import { jobStateDir } from '../core/live-jobs.js';
 import { stripAnsi } from '../core/ansi.js';
 import { readCodexAppServerUsage, readCodexCliVersion, stopCodexProcess } from './codex-app-server.js';
@@ -688,13 +688,20 @@ export function agyUsageCwd(): string { return join(resolvePath(jobStateDir()), 
  * 查找順序不變，只是把相對項目換成同一個位置的絕對寫法。
  */
 export function pinAgyCommandToServerCwd(cliPath: string, env: NodeJS.ProcessEnv, base: string = process.cwd(), platform: NodeJS.Platform = process.platform): { file: string; env: NodeJS.ProcessEnv } {
-  const file = !isAbsolute(cliPath) && /[\\/]/.test(cliPath) ? resolvePath(base, cliPath) : cliPath;
-  const pathKey = Object.keys(env).find(k => (platform === 'win32' ? k.toUpperCase() === 'PATH' : k === 'PATH'));
+  const win = platform === 'win32';
+  // 完整路徑才原樣保留：Windows 的 \tools、D:tools 雖被 isAbsolute 視為絕對，仍隨磁碟／cwd 變。
+  const qualified = (p: string) => (win ? /^([A-Za-z]:[\\/]|[\\/]{2})/.test(p) : p.startsWith('/'));
+  // POSIX 不做字面正規化：bin/../agy 經過 symlink 時要交給核心解析，resolve 先消掉 .. 會換成另一個檔。
+  // Windows 本來就由系統以字面方式處理 ..，resolve 的結果相同，而且能補上磁碟代號。
+  const anchor = (p: string) => (qualified(p) ? p : win ? resolvePath(base, p) : `${base.replace(/\/+$/, '')}/${p}`);
+  // POSIX 的反斜線是檔名的一部分，不是分隔符：tools\agy 是裸名稱，照樣走 PATH 查找。
+  const file = (win ? /[\\/]/ : /\//).test(cliPath) ? anchor(cliPath) : cliPath;
+  const pathKey = Object.keys(env).find(k => (win ? k.toUpperCase() === 'PATH' : k === 'PATH'));
   if (!pathKey || typeof env[pathKey] !== 'string') return { file, env };
-  const sep = platform === 'win32' ? ';' : ':';
+  const sep = win ? ';' : ':';
   const pinned = env[pathKey]!.split(sep).map((entry) => {
-    if (entry === '') return platform === 'win32' ? entry : base; // POSIX 的空項目＝目前目錄；Windows 忽略空項目
-    return isAbsolute(entry) ? entry : resolvePath(base, entry);
+    if (entry === '') return win ? entry : base; // POSIX 的空項目＝目前目錄；Windows 忽略空項目
+    return anchor(entry);
   }).join(sep);
   return { file, env: { ...env, [pathKey]: pinned } };
 }

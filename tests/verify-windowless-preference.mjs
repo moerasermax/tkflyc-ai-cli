@@ -122,21 +122,43 @@ check('紀錄放在 AI_CLI_STATE_DIR', recordPath === join(stateDir, 'windowless
   const t0 = Date.now();
   const r = pref.recordWindowlessDeletion('C:/fake/x.exe', 'missing', null);
   const waited = Date.now() - t0;
-  check('鎖拿不到 → 有限等待後照樣寫入', r?.count === before + 2 && waited < 3000, `waited=${waited} ${JSON.stringify(r)}`);
+  check('鎖拿不到 → 確實等過（約 0.5 秒）、有上限，之後照樣寫入', r?.count === before + 2 && waited >= 400 && waited < 1500, `waited=${waited} ${JSON.stringify(r)}`);
   check('別人的鎖不被拿走', existsSync(lockPath));
   rmSync(lockPath, { force: true });
+  // 持鎖期間鎖被別人換掉（持有過久被回收、對方建立了自己的鎖）→ 釋放時不刪別人的鎖
+  pref.withDeletionRecordLock(() => { writeFileSync(lockPath, 'someone-else'); });
+  check('釋放時核對 token，不刪別人的鎖', existsSync(lockPath) && readFileSync(lockPath, 'utf-8') === 'someone-else');
+  rmSync(lockPath, { force: true });
+  pref.withDeletionRecordLock(() => {});
+  check('正常釋放會刪掉自己的鎖', !existsSync(lockPath));
 }
 
 // ---- 相對的 AI_CLI_STATE_DIR／AI_CLI_CONFIG_DIR：交給 runner／worker 前先釘成絕對路徑 ----
 {
   const { buildWorkerEnv } = await import('../dist/core/worker-env.js');
   const saved = { s: process.env.AI_CLI_STATE_DIR, c: process.env.AI_CLI_CONFIG_DIR };
+  const restore = () => {
+    for (const k of Object.keys(process.env)) if (/^ai_cli_(state|config)_dir$/i.test(k)) delete process.env[k];
+    if (saved.s !== undefined) process.env.AI_CLI_STATE_DIR = saved.s;
+    if (saved.c !== undefined) process.env.AI_CLI_CONFIG_DIR = saved.c;
+  };
   process.env.AI_CLI_STATE_DIR = 'rel-state'; process.env.AI_CLI_CONFIG_DIR = join('.', 'rel-config');
   let env;
-  try { env = buildWorkerEnv(); } finally { process.env.AI_CLI_STATE_DIR = saved.s; process.env.AI_CLI_CONFIG_DIR = saved.c; }
+  try { env = buildWorkerEnv(); } finally { restore(); }
   check('相對 state／config 目錄 → 以本行程 cwd 解析成絕對路徑', env.AI_CLI_STATE_DIR === resolvePath('rel-state') && env.AI_CLI_CONFIG_DIR === resolvePath('rel-config'), `${env.AI_CLI_STATE_DIR} ${env.AI_CLI_CONFIG_DIR}`);
-  check('絕對路徑原樣保留、仍標記 worker', buildWorkerEnv().AI_CLI_STATE_DIR === saved.s && buildWorkerEnv().AI_CLI_WORKER === '1');
+  check('完整路徑不變、仍標記 worker', buildWorkerEnv().AI_CLI_STATE_DIR === resolvePath(saved.s) && buildWorkerEnv().AI_CLI_WORKER === '1');
   check('buildWorkerEnv 不改動本行程的 env', process.env.AI_CLI_STATE_DIR === saved.s);
+  if (process.platform === 'win32') {
+    // oo 被 isAbsolute 視為絕對，其實隨磁碟變：要補上本行程的磁碟代號
+    process.env.AI_CLI_STATE_DIR = '\\rooted-state';
+    try { env = buildWorkerEnv(); } finally { restore(); }
+    check('Windows：\\rooted 這種隨磁碟變的寫法也釘成含磁碟的完整路徑', env.AI_CLI_STATE_DIR === resolvePath('\\rooted-state') && /^[A-Za-z]:/.test(env.AI_CLI_STATE_DIR), env.AI_CLI_STATE_DIR);
+    // Windows 的環境變數名稱不分大小寫：小寫的 ai_cli_state_dir 也要轉
+    delete process.env.AI_CLI_STATE_DIR; process.env.ai_cli_state_dir = 'rel-lower';
+    try { env = buildWorkerEnv(); } finally { restore(); }
+    const key = Object.keys(env).find((k) => k.toUpperCase() === 'AI_CLI_STATE_DIR');
+    check('Windows：小寫的 ai_cli_state_dir 也轉成絕對路徑', !!key && env[key] === resolvePath('rel-lower'), `${key}=${key && env[key]}`);
+  }
 }
 
 // ---- (c) 通知條件 ----
