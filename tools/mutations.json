@@ -1438,8 +1438,8 @@
   {
     "name": "Vendor CLI worker marker becomes 0",
     "file": "src/core/worker-env.ts",
-    "from": "  return { ...process.env, AI_CLI_WORKER: '1' };",
-    "to": "  return { ...process.env, AI_CLI_WORKER: '0' };",
+    "from": "  const env: NodeJS.ProcessEnv = { ...process.env, AI_CLI_WORKER: '1' };",
+    "to": "  const env: NodeJS.ProcessEnv = { ...process.env, AI_CLI_WORKER: '0' };",
     "expect": "ProcessService（父值 未設定） 子行程收到 AI_CLI_WORKER=1",
     "script": "verify-exec-contract.mjs"
   },
@@ -11015,5 +11015,37 @@
     "to": "    if (instructions.length <= Infinity) return instructions;",
     "script": "verify-standard-equipment.mjs",
     "expect": "超過 2,000 字元改用只列項目及查看方式的精簡提醒"
+  },
+  {
+    "name": "刪除紀錄不上鎖（多行程同時記錄會少記）",
+    "file": "src/core/windowless-preference.ts",
+    "from": "    try { fd = openSync(lock, 'wx'); break; } catch (error) {",
+    "to": "    try { break; } catch (error) {",
+    "script": "verify-windowless-preference.mjs",
+    "expect": "次數不少記"
+  },
+  {
+    "name": "相對 AI_CLI_STATE_DIR／CONFIG_DIR 原樣交給 runner",
+    "file": "src/core/worker-env.ts",
+    "from": "    if (value && !isAbsolute(value)) env[name] = resolve(value);",
+    "to": "    if (value && !isAbsolute(value)) env[name] = value;",
+    "script": "verify-windowless-preference.mjs",
+    "expect": "相對 state／config 目錄"
+  },
+  {
+    "name": "agy 額度查詢不釘 PATH 相對項目",
+    "file": "src/plugins/usage-service.ts",
+    "from": "    return isAbsolute(entry) ? entry : resolvePath(base, entry);",
+    "to": "    return entry;",
+    "script": "verify-usage-parse.mjs",
+    "expect": "PATH 的相對項目"
+  },
+  {
+    "name": "agy 額度查詢不解析相對指令路徑",
+    "file": "src/plugins/usage-service.ts",
+    "from": "  const file = !isAbsolute(cliPath) && /[\\\\/]/.test(cliPath) ? resolvePath(base, cliPath) : cliPath;",
+    "to": "  const file = cliPath;",
+    "script": "verify-usage-parse.mjs",
+    "expect": "相對指令路徑"
   }
 ]

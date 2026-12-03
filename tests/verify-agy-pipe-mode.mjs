@@ -27,7 +27,7 @@
 
 import '../tools/stubs/catalog-test-env.mjs';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync as renameSyncReal, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync as renameSyncReal, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -435,7 +435,8 @@ await test('agy 相對 AI_CLI_STATE_DIR 也建立絕對路徑的 prompt 目錄',
   finally { process.chdir(savedCwd); process.env.AI_CLI_STATE_DIR = savedState; }
   try {
     assert.ok(isAbsolute(cmd.temporaryPromptDir), cmd.temporaryPromptDir);
-    assert.ok(cmd.temporaryPromptDir.startsWith(resolvePath(TEMP, 'rel-state')), '以建立當下的 cwd 解析');
+    // macOS 的 tmpdir() 是 /var/folders/…（指向 /private/var/… 的 symlink），chdir 後 process.cwd() 回的是解析後的真實路徑
+    assert.ok(cmd.temporaryPromptDir.startsWith(resolvePath(realpathSync(TEMP), 'rel-state')), '以建立當下的 cwd 解析');
     assert.equal(cmd.args[cmd.args.indexOf('--add-dir') + 1], cmd.temporaryPromptDir);
     assert.equal(readFileSync(join(cmd.temporaryPromptDir, agy.AGY_PROMPT_FILE_NAME), 'utf8'), LONG_PROMPT, '換回原 cwd 後仍讀得到');
   } finally { cleanupBuilt(cmd); }

@@ -1,9 +1,22 @@
+import { isAbsolute, resolve } from 'node:path';
+
+/** ai-cli 自己的目錄設定：子行程（runner、vendor CLI）cwd 不同，相對值會指到別處。 */
+const AI_CLI_DIR_VARS = ['AI_CLI_STATE_DIR', 'AI_CLI_CONFIG_DIR'] as const;
+
 /**
  * vendor CLI 子行程環境：保留呼叫端環境，標記這個 CLI 是 ai-cli 啟動的。
  * SessionStart hook 可據此注入 worker 政策，避免把主導者派工規則套到 worker。
+ * AI_CLI_STATE_DIR／AI_CLI_CONFIG_DIR 若是相對路徑，以本行程的 cwd 解析成絕對路徑再交下去：
+ * runner 的 cwd 是安裝根目錄、worker 的 cwd 是 workFolder，沿用相對值會讓 set_config 寫的偏好、
+ * runner 寫的刪除紀錄與 MCP／doctor 讀的位置分家。
  */
 export function buildWorkerEnv(): NodeJS.ProcessEnv {
-  return { ...process.env, AI_CLI_WORKER: '1' };
+  const env: NodeJS.ProcessEnv = { ...process.env, AI_CLI_WORKER: '1' };
+  for (const name of AI_CLI_DIR_VARS) {
+    const value = env[name];
+    if (value && !isAbsolute(value)) env[name] = resolve(value);
+  }
+  return env;
 }
 
 /** 穩定識別碼也供驗收器辨識機制拒絕；只檢查 ai-cli 自己的環境。 */

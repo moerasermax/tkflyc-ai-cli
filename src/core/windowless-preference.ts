@@ -8,7 +8,7 @@
  *
  * 這裡的所有讀寫都**不得讓 run 失敗**：紀錄讀不到或壞掉＝沒有紀錄；寫入失敗就算了。
  */
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { jobStateDir } from './live-jobs.js';
 import { loadUserConfig, type UserConfig, type WindowlessHostPreference } from './user-config.js';
@@ -64,6 +64,35 @@ function writeRecord(record: WindowlessDeletionRecord): boolean {
   }
 }
 
+/** 鎖檔：MCP server 與 runner 可能同時記錄，讀出→加一→寫回 要整段互斥，否則會少記一次或把新紀錄蓋回舊的。 */
+const LOCK_WAIT_MS = 500, LOCK_STALE_MS = 5_000, LOCK_POLL_MS = 20;
+function sleepSync(ms: number): void { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+
+/**
+ * 在鎖內執行 read-modify-write。拿不到鎖（逾時、權限）時照樣執行：這只是紀錄，不能為了它讓 run 失敗或卡住。
+ * 超過 LOCK_STALE_MS 的鎖視為持有者已死，直接回收。
+ */
+export function withDeletionRecordLock<T>(fn: () => T, waitMs: number = LOCK_WAIT_MS): T {
+  const lock = `${windowlessDeletionPath()}.lock`;
+  let fd: number | undefined;
+  const deadline = Date.now() + waitMs;
+  try { mkdirSync(jobStateDir(), { recursive: true }); } catch { /* 下面 open 會再失敗，照樣不鎖執行 */ }
+  for (;;) {
+    try { fd = openSync(lock, 'wx'); break; } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') break;
+      try { if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) { rmSync(lock, { force: true }); continue; } } catch { if (Date.now() >= deadline) break; continue; }
+      if (Date.now() >= deadline) break;
+      sleepSync(LOCK_POLL_MS);
+    }
+  }
+  try { return fn(); } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+      try { rmSync(lock, { force: true }); } catch { /* ignore */ }
+    }
+  }
+}
+
 /**
  * 記下「這個行程偵測到 exe 用不了」。次數累加、時間與路徑更新；防毒名稱沿用舊紀錄，
  * 另外非同步（不擋呼叫端、不讓行程為它多活）查一次，查到就補進紀錄。
@@ -75,20 +104,21 @@ export function recordWindowlessDeletion(
   probe: (() => Promise<string[] | null>) | null = defaultAntivirusProbe,
 ): WindowlessDeletionRecord | undefined {
   try {
-    const previous = readWindowlessDeletion();
-    const record: WindowlessDeletionRecord = {
-      count: (previous?.count ?? 0) + 1,
-      lastAt: new Date().toISOString(),
-      path,
-      kind,
-      antivirus: previous?.antivirus ?? null,
-    };
-    if (!writeRecord(record)) return undefined;
+    const record = withDeletionRecordLock(() => {
+      const previous = readWindowlessDeletion();
+      const next: WindowlessDeletionRecord = {
+        count: (previous?.count ?? 0) + 1,
+        lastAt: new Date().toISOString(),
+        path,
+        kind,
+        antivirus: previous?.antivirus ?? null,
+      };
+      return writeRecord(next) ? next : undefined;
+    });
+    if (!record) return undefined;
     if (probe) {
       probe().then((antivirus) => {
-        if (!antivirus) return;
-        const current = readWindowlessDeletion();
-        if (current) writeRecord({ ...current, antivirus });
+        if (antivirus) updateWindowlessDeletionAntivirus(antivirus);
       }, () => { /* 查不到就算了 */ });
     }
     return record;
@@ -98,8 +128,13 @@ export function recordWindowlessDeletion(
 /** doctor 查到防毒時順手補進紀錄（紀錄存在才補）。 */
 export function updateWindowlessDeletionAntivirus(antivirus: string[] | null | undefined): void {
   if (!antivirus || antivirus.length === 0) return;
-  const current = readWindowlessDeletion();
-  if (current && JSON.stringify(current.antivirus) !== JSON.stringify(antivirus)) writeRecord({ ...current, antivirus });
+  try {
+    withDeletionRecordLock(() => {
+      // 鎖內重讀：只改 antivirus 欄位，不把別的行程剛寫的次數／時間蓋回舊值。
+      const current = readWindowlessDeletion();
+      if (current && JSON.stringify(current.antivirus) !== JSON.stringify(antivirus)) writeRecord({ ...current, antivirus });
+    });
+  } catch { /* 只是補欄位 */ }
 }
 
 function defaultAntivirusProbe(): Promise<string[] | null> {

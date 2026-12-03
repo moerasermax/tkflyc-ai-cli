@@ -12,9 +12,9 @@
  */
 import '../tools/stubs/catalog-test-env.mjs';
 import cp from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 let failed = 0;
@@ -95,6 +95,48 @@ check('紀錄放在 AI_CLI_STATE_DIR', recordPath === join(stateDir, 'windowless
   process.env.AI_CLI_STATE_DIR = savedState;
   check('state dir 不能寫 → 回 undefined、不丟錯', !threw && result === undefined);
   rmSync(join(blocker, '..'), { recursive: true, force: true });
+}
+
+// ---- (b 續) 多行程同時記錄不少記（MCP server 與 runner 可能同時偵測到）；鎖的殘留與逾時 ----
+{
+  rmSync(recordPath, { force: true });
+  const prefUrl = new URL('../dist/core/windowless-preference.js', import.meta.url).href;
+  const workers = 6, each = 5;
+  const code = `const p = await import(${JSON.stringify(prefUrl)}); for (let i = 0; i < ${each}; i++) p.recordWindowlessDeletion('C:/fake/race.exe', 'blocked', null);`;
+  const runs = Array.from({ length: workers }, () => new Promise((resolve) => {
+    const child = cp.spawn(process.execPath, ['--input-type=module', '-e', code], { env: { ...process.env }, stdio: 'ignore', windowsHide: true });
+    child.on('exit', resolve); child.on('error', resolve);
+  }));
+  await Promise.all(runs);
+  check(`${workers} 個行程各記 ${each} 次 → 次數不少記`, pref.readWindowlessDeletion()?.count === workers * each, JSON.stringify(pref.readWindowlessDeletion()));
+  check('記完不留鎖檔', !readdirSync(stateDir).some((f) => f.endsWith('.lock')));
+  // 殘留的舊鎖（持有者已死）→ 回收，照常寫入
+  const lockPath = `${recordPath}.lock`;
+  writeFileSync(lockPath, '');
+  const old = new Date(Date.now() - 60_000); utimesSync(lockPath, old, old);
+  const before = pref.readWindowlessDeletion()?.count ?? 0;
+  pref.recordWindowlessDeletion('C:/fake/x.exe', 'missing', null);
+  check('殘留的舊鎖被回收、照常累加', pref.readWindowlessDeletion()?.count === before + 1 && !existsSync(lockPath));
+  // 新鮮的鎖一直不放 → 等到期限後照樣寫入（紀錄不能讓 run 卡住或失敗）
+  writeFileSync(lockPath, '');
+  const t0 = Date.now();
+  const r = pref.recordWindowlessDeletion('C:/fake/x.exe', 'missing', null);
+  const waited = Date.now() - t0;
+  check('鎖拿不到 → 有限等待後照樣寫入', r?.count === before + 2 && waited < 3000, `waited=${waited} ${JSON.stringify(r)}`);
+  check('別人的鎖不被拿走', existsSync(lockPath));
+  rmSync(lockPath, { force: true });
+}
+
+// ---- 相對的 AI_CLI_STATE_DIR／AI_CLI_CONFIG_DIR：交給 runner／worker 前先釘成絕對路徑 ----
+{
+  const { buildWorkerEnv } = await import('../dist/core/worker-env.js');
+  const saved = { s: process.env.AI_CLI_STATE_DIR, c: process.env.AI_CLI_CONFIG_DIR };
+  process.env.AI_CLI_STATE_DIR = 'rel-state'; process.env.AI_CLI_CONFIG_DIR = join('.', 'rel-config');
+  let env;
+  try { env = buildWorkerEnv(); } finally { process.env.AI_CLI_STATE_DIR = saved.s; process.env.AI_CLI_CONFIG_DIR = saved.c; }
+  check('相對 state／config 目錄 → 以本行程 cwd 解析成絕對路徑', env.AI_CLI_STATE_DIR === resolvePath('rel-state') && env.AI_CLI_CONFIG_DIR === resolvePath('rel-config'), `${env.AI_CLI_STATE_DIR} ${env.AI_CLI_CONFIG_DIR}`);
+  check('絕對路徑原樣保留、仍標記 worker', buildWorkerEnv().AI_CLI_STATE_DIR === saved.s && buildWorkerEnv().AI_CLI_WORKER === '1');
+  check('buildWorkerEnv 不改動本行程的 env', process.env.AI_CLI_STATE_DIR === saved.s);
 }
 
 // ---- (c) 通知條件 ----
@@ -200,6 +242,7 @@ if (process.platform === 'win32') {
       check('env 優先於設定檔與 fallback', r.envPowershell === JSON.stringify({ mode: 'powershell', source: 'env' }), JSON.stringify(r));
       check('env compiled＋fallback 已建立＋設定檔 powershell → 仍是 compiled／env', r.envCompiled === JSON.stringify({ mode: 'compiled', source: 'env' }), JSON.stringify(r));
       check('env compiled 時 exe 仍被擋：該次照試 exe、改走 PowerShell 並成功', r.envCompiledRun === 'resolved' && r.envCompiledRan === true && r.envCompiledTriedHelper === true && r.envCompiledAfter === JSON.stringify({ mode: 'compiled', source: 'env' }), JSON.stringify(r));
+      check('同一行程第二次 run（exe 仍被擋）不重複記錄', r.afterSecondCount === 1 && r.second === 'resolved', JSON.stringify(r));
       check('偵測到時寫入刪除紀錄（每行程一次）', r.record?.count === 1 && r.record?.kind === 'blocked' && typeof r.record?.path === 'string' && r.record.path.endsWith('ai-cli-windowless-host.exe'), JSON.stringify(r.record));
     }
     {

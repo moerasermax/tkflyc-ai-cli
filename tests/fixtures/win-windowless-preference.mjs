@@ -54,6 +54,11 @@ try {
   catch (error) { result.first = String(error?.message ?? error); }
   result.ran = existsSync(marker);
   if (scenario === 'fallback') {
+    // 同一行程再跑一次：已改走 PowerShell，紀錄不可再累加（每個行程最多記一次）。
+    rmSync(marker, { force: true });
+    try { await host.runWindowless(script); result.second = 'resolved'; }
+    catch (error) { result.second = String(error?.message ?? error); }
+    result.afterSecondCount = pref.readWindowlessDeletion()?.count ?? null;
     result.afterFallback = info();
     setConfigHost('compiled');
     result.configCompiled = info();

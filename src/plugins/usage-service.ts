@@ -9,7 +9,7 @@ import { buildWorkerEnv } from '../core/worker-env.js';
 import { createRequire } from 'node:module';
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve as resolvePath } from 'node:path';
+import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { jobStateDir } from '../core/live-jobs.js';
 import { stripAnsi } from '../core/ansi.js';
 import { readCodexAppServerUsage, readCodexCliVersion, stopCodexProcess } from './codex-app-server.js';
@@ -683,6 +683,23 @@ export class CodexUsageProvider {
 export function agyUsageCwd(): string { return join(resolvePath(jobStateDir()), 'agy-usage'); }
 
 /**
+ * 換 cwd 不可順帶改變「agy 是哪一支」：相對的指令路徑（./bin/agy）與 PATH 裡的相對項目（./bin、POSIX 的空項目）
+ * 原本是以 server 的 cwd 解析，現在 PTY 改在 agyUsageCwd() 執行，所以先依 server 當下的 cwd 釘成絕對路徑。
+ * 查找順序不變，只是把相對項目換成同一個位置的絕對寫法。
+ */
+export function pinAgyCommandToServerCwd(cliPath: string, env: NodeJS.ProcessEnv, base: string = process.cwd(), platform: NodeJS.Platform = process.platform): { file: string; env: NodeJS.ProcessEnv } {
+  const file = !isAbsolute(cliPath) && /[\\/]/.test(cliPath) ? resolvePath(base, cliPath) : cliPath;
+  const pathKey = Object.keys(env).find(k => (platform === 'win32' ? k.toUpperCase() === 'PATH' : k === 'PATH'));
+  if (!pathKey || typeof env[pathKey] !== 'string') return { file, env };
+  const sep = platform === 'win32' ? ';' : ':';
+  const pinned = env[pathKey]!.split(sep).map((entry) => {
+    if (entry === '') return platform === 'win32' ? entry : base; // POSIX 的空項目＝目前目錄；Windows 忽略空項目
+    return isAbsolute(entry) ? entry : resolvePath(base, entry);
+  }).join(sep);
+  return { file, env: { ...env, [pathKey]: pinned } };
+}
+
+/**
  * agy 對未信任資料夾的提示（agy 1.5.22 實測原文，Windows）：
  *   "Do you trust the contents of this project?"
  *   "> Yes, I trust this folder" / "No, exit"
@@ -711,7 +728,8 @@ export class AgyUsageProvider {
       try {
         mkdirSync(cwd, { recursive: true });
         const pty = this.ptyFactory();
-        ptyProc = pty.spawn(this.cliPath, ['--dangerously-skip-permissions'], { name: 'xterm-color', cols: 220, rows: 50, cwd, env: buildWorkerEnv() });
+        const pinned = pinAgyCommandToServerCwd(this.cliPath, buildWorkerEnv());
+        ptyProc = pty.spawn(pinned.file, ['--dangerously-skip-permissions'], { name: 'xterm-color', cols: 220, rows: 50, cwd, env: pinned.env });
       } catch (e) { reject(e); return; }
       if (!ptyProc?.pid) { reject(new Error('agy pty.spawn returned no pid')); return; }
 
