@@ -2,7 +2,8 @@
  * D1: invert only the authorized policy edits, then verify every other byte (LF space).
  * 2026-11-10（依額度與難度選模型）：再放行標題、第 2 條、第 11 條；先還原成 2026-11-08 的版本，再走原本的還原。
  * 2026-11-18（v2.6）：再放行標題與第 2 條的 Codex 換代（6.2 代）。
- * 2026-11-26（v2.7）：再放行標題、第 14 條結尾（稽核也走 API 額度）與新增的第 15、16 條，最先還原。
+ * 2026-11-26（v2.7）：再放行標題、第 14 條結尾（稽核也走 API 額度）與新增的第 15、16 條。
+ * 2026-12-14：再放行第 9 條（移除預設工作預算），最先還原。
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -15,6 +16,9 @@ const rule13 = '13. ai-cli_kernel 同時最多 3 個 run，同一個 repo 一次
 const rule15 = `15. 派工單與收件：派工單一律寫明①不要寫知識庫②所有指令前景執行、不用 run_in_background（非互動 worker 回合一結束行程就退出，背景結果沒人接）③只能停止自己啟動且核對過 pid 的程序，不得用名稱比對 kill④Windows 上 spawn 一律 windowsHide: true⑤備份與暫存放 repo 外。唯讀工作傳 capabilities: ["fs/read","analysis/produce"]：run 沒有 mode 參數（傳了會被靜默忽略），省略 capabilities 就是完整權限。審查由作者以外的那一家做，結果逐條對原始碼驗證再採納。會改檔的 job 同時最多 2 個、範圍互不重疊。job 交件就立刻把回覆存檔（結束約 30 分鐘後 job store 清掉，get_result 回 not found）。驗收分三層、不能互相代替：身分（結果屬於這次執行；exit 0 加空訊息或 elapsedSec 0 要懷疑撞號）、存活（看作業系統程序）、交付（讀結尾，「我先等…」就是沒做完，用 session_id 續接；看 diff、自己重跑測試）（使用者 2026-11-10～11-24 的派工實務）。`;
 const rule16 = '16. ai-cli_kernel 的核准是使用者的：「由誰執行」選了 kernel 不等於同意開跑。委任書停在 awaiting_approval，把目標、可改路徑、預算、回復點列給使用者看，說可以跑才核准；不得用腳本代為核准（使用者 2026-11-08 決定）。';
 const edits = [
+  // 2026-12-14：第 9 條移除預設工作預算，只留 context 停止條件。先還原成移除前。
+  ['9. 不設搜尋／工具／讀檔／改檔數的預設預算（使用者 2026-12-14 移除）；context 約 512K 時停止回報。',
+    '9. 預算：search 8、tool 20、read 15 files、edit 5 files、test/fix 2 cycles、context 約 512K；達限即停止回報。'],
   // 2026-11-26 v2.7：第 14 條把唯讀稽核納入 API 額度、補長測試改本機跑；新增第 15、16 條。先還原成 v2.6。
   ['【ai-cli 精簡派工政策 v2.7（2026-11-26）】', '【ai-cli 精簡派工政策 v2.6（2026-11-18）】'],
   ['需要較強模型時說明理由。獨立審查（唯讀稽核）也算驗證工作，同樣用 direct-api；跑很久的測試（例如完整測試套件）direct-api 會被中斷，改用本機腳本序列跑。實作與修 bug 仍照第 2 條（使用者 2026-11-18 決定；稽核納入 2026-11-24 決定）。',
